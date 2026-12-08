@@ -301,6 +301,7 @@ roomsRouter.post('/:code/start', requireUser, async (req: AuthenticatedRequest, 
     await broadcastRoomState(room.id, { type: 'DRAFT_STARTED' });
     res.json({ state });
   } catch (err: any) {
+    console.error('Start draft error:', err);
     res.status(400).json({ error: err?.message || 'Failed to start draft.' });
   }
 });

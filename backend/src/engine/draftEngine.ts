@@ -107,82 +107,103 @@ export async function startDraftForRoom(roomId: string, adminUserId: string) {
   const userCount = room.participants.length;
   const required = calculateRequiredStacks(userCount);
 
-  await prisma.$transaction(async (tx) => {
-    // Reassign sequential draftOrder cleanly 0..U-1
-    for (let i = 0; i < room.participants.length; i++) {
-      await tx.roomParticipant.update({
-        where: { id: room.participants[i].id },
-        data: { draftOrder: i },
-      });
-      await tx.userSquad.upsert({
-        where: { participantId: room.participants[i].id },
-        update: { totalDrafted: 0 },
-        create: { roomId, participantId: room.participants[i].id, totalDrafted: 0 },
-      });
-    }
-
-    // Generate shuffled unique stacks per category
-    for (let sIdx = 0; sIdx < DRAFT_CATEGORIES.length; sIdx++) {
-      const cat = DRAFT_CATEGORIES[sIdx];
-      const countNeeded = required[cat];
-      const candidates = await tx.player.findMany({
+  // Fetch & shuffle all 4 category pools outside the transaction to minimize lock/tx time
+  const categoryCandidates = await Promise.all(
+    DRAFT_CATEGORIES.map(async (cat) => {
+      const candidates = await prisma.player.findMany({
         where: { ...baseWhere, primaryCategory: cat },
-        include: { stats: true },
+        select: { id: true },
       });
-
+      const countNeeded = required[cat];
       const selected = shuffleArray(candidates).slice(0, countNeeded);
       if (selected.length < countNeeded) {
         throw new Error(`Insufficient players in ${cat}`);
       }
+      return { cat, countNeeded, selected };
+    })
+  );
 
-      for (let idx = 0; idx < selected.length; idx++) {
-        await tx.draftCardStack.create({
-          data: {
-            roomId,
-            category: cat,
-            playerId: selected[idx].id,
-            stackOrder: idx,
-            isPicked: false,
-          },
-        });
-      }
+  const stackRows: Array<{
+    roomId: string;
+    category: string;
+    playerId: string;
+    stackOrder: number;
+    isPicked: boolean;
+  }> = [];
+  const categoryStateRows: Array<{
+    roomId: string;
+    category: string;
+    stageOrder: number;
+    status: string;
+    totalCards: number;
+    startedAt: Date | null;
+  }> = [];
 
-      await tx.draftCategoryState.create({
-        data: {
-          roomId,
-          category: cat,
-          stageOrder: sIdx + 1,
-          status: sIdx === 0 ? 'ACTIVE' : 'LOCKED',
-          totalCards: countNeeded,
-          startedAt: sIdx === 0 ? new Date() : null,
-        },
+  categoryCandidates.forEach(({ cat, countNeeded, selected }, sIdx) => {
+    selected.forEach((pl, idx) => {
+      stackRows.push({
+        roomId,
+        category: cat,
+        playerId: pl.id,
+        stackOrder: idx,
+        isPicked: false,
       });
-    }
+    });
+    categoryStateRows.push({
+      roomId,
+      category: cat,
+      stageOrder: sIdx + 1,
+      status: sIdx === 0 ? 'ACTIVE' : 'LOCKED',
+      totalCards: countNeeded,
+      startedAt: sIdx === 0 ? new Date() : null,
+    });
+  });
 
-    // Initialize pass allowance for stage 1 (BATTER)
-    for (const p of room.participants) {
-      await tx.passUsage.create({
-        data: {
+  await prisma.$transaction(
+    async (tx) => {
+      await Promise.all(
+        room.participants.map((p, i) =>
+          tx.roomParticipant.update({
+            where: { id: p.id },
+            data: { draftOrder: i },
+          })
+        )
+      );
+
+      await tx.userSquad.deleteMany({ where: { roomId } });
+      await tx.userSquad.createMany({
+        data: room.participants.map((p) => ({
+          roomId,
+          participantId: p.id,
+          totalDrafted: 0,
+        })),
+      });
+
+      await tx.draftCardStack.createMany({ data: stackRows });
+      await tx.draftCategoryState.createMany({ data: categoryStateRows });
+      await tx.passUsage.createMany({
+        data: room.participants.map((p) => ({
           roomId,
           participantId: p.id,
           category: 'BATTER',
           passesUsed: 0,
           passLimit: room.settings!.passLimit,
+        })),
+      });
+
+      await tx.room.update({
+        where: { id: roomId },
+        data: {
+          status: 'DRAFTING',
+          currentCategory: 'BATTER',
+          currentTurnIndex: 0,
+          turnStartedAt: new Date(),
+          configLocked: true,
         },
       });
-    }
-
-    await tx.room.update({
-      where: { id: roomId },
-      data: {
-        status: 'DRAFTING',
-        currentCategory: 'BATTER',
-        currentTurnIndex: 0,
-        turnStartedAt: new Date(),
-        configLocked: true,
-      },
-    });
-  });
+    },
+    { timeout: 25000, maxWait: 10000 }
+  );
 
   return getRoomStateForUser(roomId, adminUserId);
 }
@@ -305,7 +326,7 @@ export async function pickCard(roomId: string, userId: string, cardId: string) {
     });
 
     return { pickedCard: card, category };
-  });
+  }, { timeout: 15000, maxWait: 10000 });
 }
 
 export async function passTurn(roomId: string, userId: string, isTimeout = false) {
@@ -385,7 +406,7 @@ export async function passTurn(roomId: string, userId: string, isTimeout = false
     });
 
     return { passedBy: participant.displayName, category };
-  });
+  }, { timeout: 15000, maxWait: 10000 });
 }
 
 export async function confirmNextSet(roomId: string, userId: string) {
@@ -443,19 +464,16 @@ export async function confirmNextSet(roomId: string, userId: string) {
         });
 
         // Fresh pass allowance for every participant in the new category
-        for (const p of room.participants) {
-          await tx.passUsage.upsert({
-            where: { roomId_participantId_category: { roomId, participantId: p.id, category: nextCat } },
-            update: { passesUsed: 0, passLimit: room.settings.passLimit },
-            create: {
-              roomId,
-              participantId: p.id,
-              category: nextCat,
-              passesUsed: 0,
-              passLimit: room.settings.passLimit,
-            },
-          });
-        }
+        await tx.passUsage.deleteMany({ where: { roomId, category: nextCat } });
+        await tx.passUsage.createMany({
+          data: room.participants.map((p) => ({
+            roomId,
+            participantId: p.id,
+            category: nextCat,
+            passesUsed: 0,
+            passLimit: room.settings!.passLimit,
+          })),
+        });
 
         await tx.room.update({
           where: { id: roomId },
@@ -497,7 +515,7 @@ export async function confirmNextSet(roomId: string, userId: string) {
       }
       return { unlockedCategory: null, completedDraft: false, approvalCount: approvals.length, totalParticipants: room.participants.length };
     }
-  });
+  }, { timeout: 15000, maxWait: 10000 });
 }
 
 export async function validateAndSubmitPlayingXI(
@@ -582,62 +600,55 @@ export async function validateAndSubmitPlayingXI(
 
   const teamName = payload.teamName?.trim() || `${participant.displayName}'s Royal XI`;
 
-  await prisma.$transaction(async (tx) => {
-    const existing = await tx.playingXI.findUnique({ where: { participantId: participant.id } });
-    if (existing) {
-      await tx.playingXISlot.deleteMany({ where: { playingXIId: existing.id } });
-      await tx.playingXI.update({
-        where: { id: existing.id },
-        data: {
-          teamName,
-          captainPlayerId: payload.captainPlayerId,
-          viceCaptainPlayerId: payload.viceCaptainPlayerId,
-          wicketkeeperPlayerId: payload.wicketkeeperPlayerId,
-          submittedAt: new Date(),
-        },
-      });
-      for (const s of slots) {
-        await tx.playingXISlot.create({
+  await prisma.$transaction(
+    async (tx) => {
+      const existing = await tx.playingXI.findUnique({ where: { participantId: participant.id } });
+      let playingXIId: string;
+      if (existing) {
+        await tx.playingXISlot.deleteMany({ where: { playingXIId: existing.id } });
+        await tx.playingXI.update({
+          where: { id: existing.id },
           data: {
-            playingXIId: existing.id,
-            playerId: s.playerId,
-            battingOrder: s.battingOrder,
-            fieldZone: s.fieldZone,
-            posX: s.posX,
-            posY: s.posY,
+            teamName,
+            captainPlayerId: payload.captainPlayerId,
+            viceCaptainPlayerId: payload.viceCaptainPlayerId,
+            wicketkeeperPlayerId: payload.wicketkeeperPlayerId,
+            submittedAt: new Date(),
           },
         });
-      }
-    } else {
-      const created = await tx.playingXI.create({
-        data: {
-          roomId,
-          participantId: participant.id,
-          teamName,
-          captainPlayerId: payload.captainPlayerId,
-          viceCaptainPlayerId: payload.viceCaptainPlayerId,
-          wicketkeeperPlayerId: payload.wicketkeeperPlayerId,
-        },
-      });
-      for (const s of slots) {
-        await tx.playingXISlot.create({
+        playingXIId = existing.id;
+      } else {
+        const created = await tx.playingXI.create({
           data: {
-            playingXIId: created.id,
-            playerId: s.playerId,
-            battingOrder: s.battingOrder,
-            fieldZone: s.fieldZone,
-            posX: s.posX,
-            posY: s.posY,
+            roomId,
+            participantId: participant.id,
+            teamName,
+            captainPlayerId: payload.captainPlayerId,
+            viceCaptainPlayerId: payload.viceCaptainPlayerId,
+            wicketkeeperPlayerId: payload.wicketkeeperPlayerId,
           },
         });
+        playingXIId = created.id;
       }
-    }
 
-    const totalSubmitted = await tx.playingXI.count({ where: { roomId } });
-    if (totalSubmitted >= room.participants.length) {
-      await tx.room.update({ where: { id: roomId }, data: { status: 'COMPLETED' } });
-    }
-  });
+      await tx.playingXISlot.createMany({
+        data: slots.map((s) => ({
+          playingXIId,
+          playerId: s.playerId,
+          battingOrder: s.battingOrder,
+          fieldZone: s.fieldZone,
+          posX: s.posX,
+          posY: s.posY,
+        })),
+      });
+
+      const totalSubmitted = await tx.playingXI.count({ where: { roomId } });
+      if (totalSubmitted >= room.participants.length) {
+        await tx.room.update({ where: { id: roomId }, data: { status: 'COMPLETED' } });
+      }
+    },
+    { timeout: 20000, maxWait: 10000 }
+  );
 
   return getRoomStateForUser(roomId, userId);
 }
