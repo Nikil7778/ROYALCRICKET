@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+**/dist/
+*.tsbuildinfo
+
+# Environment & Secrets
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+!.env.example
+
+# Local SQLite database & runtime caches/uploads
+backend/prisma/*.db
+backend/prisma/*.db-journal
+backend/cache/
+backend/uploads/
+
+# Deployment artifacts
+.vercel
+.railway
+

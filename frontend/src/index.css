@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+@theme {
+  --color-royal-bg: #080A12;
+  --color-royal-surface: #111522;
+  --color-royal-card: #151515;
+  --color-gold-metallic: #D4AF37;
+  --color-gold-bright: #F5D77A;
+  --color-royal-muted: #A5A5B5;
+  --font-display: "Cinzel", "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #080A12;
+    color: #ffffff;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: hidden;
+    background-color: #080A12;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.gold-gradient-text {
+  background: linear-gradient(135deg, #F5D77A 0%, #D4AF37 45%, #B8860B 75%, #F5D77A 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+.gold-btn {
+  background: linear-gradient(135deg, #F5D77A 0%, #D4AF37 50%, #AA8218 100%);
+  color: #080A12;
+  box-shadow: 0 4px 24px rgba(212, 175, 55, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  transition: transform 0.2s ease, box-shadow 0.2s ease, filter 0.2s ease;
+}
+
+.gold-btn:hover:not(:disabled) {
+  filter: brightness(1.07);
+  box-shadow: 0 8px 32px rgba(245, 215, 122, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  transform: translateY(-1px);
+}
+
+.gold-btn:active:not(:disabled) {
+  transform: translateY(0px);
+}
+
+.royal-glass {
+  background: linear-gradient(160deg, rgba(17, 21, 34, 0.86) 0%, rgba(10, 12, 22, 0.92) 100%);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(212, 175, 55, 0.24);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+
+.royal-panel {
+  background: linear-gradient(180deg, #131828 0%, #0D101B 100%);
+  border: 1px solid rgba(212, 175, 55, 0.2);
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #080A12;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 55, 0.3);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 215, 122, 0.55);
+}
+
+/* Card 3D flip support */
+.perspective-1200 {
+  perspective: 1200px;
+}
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+.backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+

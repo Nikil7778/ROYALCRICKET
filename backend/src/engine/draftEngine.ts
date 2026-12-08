@@ -1,0 +1,793 @@
+import { prisma } from '../db.js';
+import {
+  calculateRequiredStacks,
+  CompositionRules,
+  DEFAULT_COMPOSITION_RULES,
+  DRAFT_CATEGORIES,
+  DraftCategory,
+  getNextCategory,
+} from '../types.js';
+
+export function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw || raw === 'ALL') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function getEligiblePoolCounts(roomId: string) {
+  const room = await prisma.room.findUnique({
+    where: { id: roomId },
+    include: { settings: true, participants: true },
+  });
+  if (!room || !room.settings) throw new Error('Room not found');
+
+  const countries = parseJsonSafe<string[] | null>(room.settings.playerPoolCountries, null);
+  const eras = parseJsonSafe<string[] | null>(room.settings.playerPoolEras, null);
+  const activeStatus = room.settings.playerPoolActiveStatus;
+
+  const where: any = { isActiveInPool: true };
+  if (countries && countries.length > 0) where.country = { in: countries };
+  if (eras && eras.length > 0) where.cricketEra = { in: eras };
+  if (activeStatus && activeStatus !== 'ALL') where.activeStatus = activeStatus;
+
+  const grouped = await prisma.player.groupBy({
+    by: ['primaryCategory'],
+    where,
+    _count: true,
+  });
+
+  const available: Record<DraftCategory, number> = {
+    BATTER: 0,
+    ALL_ROUNDER: 0,
+    BOWLER: 0,
+    WICKETKEEPER: 0,
+  };
+  for (const row of grouped) {
+    if (row.primaryCategory in available) {
+      available[row.primaryCategory as DraftCategory] = row._count;
+    }
+  }
+
+  const userCount = Math.max(2, room.participants.length);
+  const required = calculateRequiredStacks(userCount);
+  const deficits: Array<{ category: DraftCategory; required: number; available: number }> = [];
+
+  for (const cat of DRAFT_CATEGORIES) {
+    if (available[cat] < required[cat]) {
+      deficits.push({ category: cat, required: required[cat], available: available[cat] });
+    }
+  }
+
+  return { available, required, deficits, sufficient: deficits.length === 0, userCount: room.participants.length };
+}
+
+export async function startDraftForRoom(roomId: string, adminUserId: string) {
+  const room = await prisma.room.findUnique({
+    where: { id: roomId },
+    include: {
+      settings: true,
+      participants: { orderBy: { draftOrder: 'asc' } },
+    },
+  });
+
+  if (!room || !room.settings) throw new Error('Room not found');
+  if (room.adminUserId !== adminUserId) throw new Error('Only the room admin can start the draft');
+  if (room.status !== 'LOBBY') throw new Error('Game has already started');
+  if (room.participants.length < 2) throw new Error('At least 2 participants are required to start the draft');
+
+  const poolCheck = await getEligiblePoolCounts(roomId);
+  if (!poolCheck.sufficient) {
+    const details = poolCheck.deficits
+      .map((d) => `${d.category}: need ${d.required}, have ${d.available}`)
+      .join('; ');
+    throw new Error(`Insufficient eligible players for ${room.participants.length} participants (${details}). Expand player pool filters or add players before starting.`);
+  }
+
+  const countries = parseJsonSafe<string[] | null>(room.settings.playerPoolCountries, null);
+  const eras = parseJsonSafe<string[] | null>(room.settings.playerPoolEras, null);
+  const activeStatus = room.settings.playerPoolActiveStatus;
+
+  const baseWhere: any = { isActiveInPool: true };
+  if (countries && countries.length > 0) baseWhere.country = { in: countries };
+  if (eras && eras.length > 0) baseWhere.cricketEra = { in: eras };
+  if (activeStatus && activeStatus !== 'ALL') baseWhere.activeStatus = activeStatus;
+
+  const userCount = room.participants.length;
+  const required = calculateRequiredStacks(userCount);
+
+  await prisma.$transaction(async (tx) => {
+    // Reassign sequential draftOrder cleanly 0..U-1
+    for (let i = 0; i < room.participants.length; i++) {
+      await tx.roomParticipant.update({
+        where: { id: room.participants[i].id },
+        data: { draftOrder: i },
+      });
+      await tx.userSquad.upsert({
+        where: { participantId: room.participants[i].id },
+        update: { totalDrafted: 0 },
+        create: { roomId, participantId: room.participants[i].id, totalDrafted: 0 },
+      });
+    }
+
+    // Generate shuffled unique stacks per category
+    for (let sIdx = 0; sIdx < DRAFT_CATEGORIES.length; sIdx++) {
+      const cat = DRAFT_CATEGORIES[sIdx];
+      const countNeeded = required[cat];
+      const candidates = await tx.player.findMany({
+        where: { ...baseWhere, primaryCategory: cat },
+        include: { stats: true },
+      });
+
+      const selected = shuffleArray(candidates).slice(0, countNeeded);
+      if (selected.length < countNeeded) {
+        throw new Error(`Insufficient players in ${cat}`);
+      }
+
+      for (let idx = 0; idx < selected.length; idx++) {
+        await tx.draftCardStack.create({
+          data: {
+            roomId,
+            category: cat,
+            playerId: selected[idx].id,
+            stackOrder: idx,
+            isPicked: false,
+          },
+        });
+      }
+
+      await tx.draftCategoryState.create({
+        data: {
+          roomId,
+          category: cat,
+          stageOrder: sIdx + 1,
+          status: sIdx === 0 ? 'ACTIVE' : 'LOCKED',
+          totalCards: countNeeded,
+          startedAt: sIdx === 0 ? new Date() : null,
+        },
+      });
+    }
+
+    // Initialize pass allowance for stage 1 (BATTER)
+    for (const p of room.participants) {
+      await tx.passUsage.create({
+        data: {
+          roomId,
+          participantId: p.id,
+          category: 'BATTER',
+          passesUsed: 0,
+          passLimit: room.settings!.passLimit,
+        },
+      });
+    }
+
+    await tx.room.update({
+      where: { id: roomId },
+      data: {
+        status: 'DRAFTING',
+        currentCategory: 'BATTER',
+        currentTurnIndex: 0,
+        turnStartedAt: new Date(),
+        configLocked: true,
+      },
+    });
+  });
+
+  return getRoomStateForUser(roomId, adminUserId);
+}
+
+async function computeNextTurnIndex(
+  tx: any,
+  roomId: string,
+  category: DraftCategory,
+  participants: Array<{ id: string; draftOrder: number }>,
+  currentTurnIndex: number
+): Promise<number> {
+  const approvals = await tx.nextSetApproval.findMany({
+    where: { roomId, category },
+    select: { participantId: true },
+  });
+  const readyIds = new Set(approvals.map((a: any) => a.participantId));
+  const total = participants.length;
+  for (let offset = 1; offset <= total; offset++) {
+    const candidateIdx = (currentTurnIndex + offset) % total;
+    if (!readyIds.has(participants[candidateIdx].id)) {
+      return candidateIdx;
+    }
+  }
+  return currentTurnIndex;
+}
+
+export async function pickCard(roomId: string, userId: string, cardId: string) {
+  return prisma.$transaction(async (tx) => {
+    const room = await tx.room.findUnique({
+      where: { id: roomId },
+      include: {
+        settings: true,
+        participants: { orderBy: { draftOrder: 'asc' } },
+      },
+    });
+    if (!room || !room.settings) throw new Error('Room not found');
+    if (room.status !== 'DRAFTING' || !room.currentCategory) throw new Error('Draft is not currently active');
+
+    const category = room.currentCategory as DraftCategory;
+    const participant = room.participants.find((p) => p.userId === userId);
+    if (!participant) throw new Error('You are not a participant in this room');
+
+    const alreadyReady = await tx.nextSetApproval.findUnique({
+      where: { roomId_participantId_category: { roomId, participantId: participant.id, category } },
+    });
+    if (alreadyReady) {
+      throw new Error('You have already confirmed Next Set for this category and cannot pick more cards.');
+    }
+
+    const activeParticipant = room.participants[room.currentTurnIndex];
+    if (!activeParticipant || activeParticipant.id !== participant.id) {
+      throw new Error(`It is currently ${activeParticipant?.displayName || 'another user'}'s turn.`);
+    }
+
+    const card = await tx.draftCardStack.findUnique({
+      where: { id: cardId },
+      include: { player: { include: { image: true, stats: true } } },
+    });
+    if (!card || card.roomId !== roomId || card.category !== category) {
+      throw new Error('Selected card does not belong to the active category stack.');
+    }
+    if (card.isPicked) {
+      throw new Error('This card has already been drafted by another participant.');
+    }
+
+    // Atomic conditional update to prevent double-ownership race conditions
+    const lockRes = await tx.draftCardStack.updateMany({
+      where: { id: cardId, isPicked: false },
+      data: { isPicked: true },
+    });
+    if (lockRes.count !== 1) {
+      throw new Error('Card was just claimed by another player.');
+    }
+
+    const pickCount = await tx.draftCardOwnership.count({ where: { roomId } });
+
+    await tx.draftCardOwnership.create({
+      data: {
+        roomId,
+        participantId: participant.id,
+        cardId: card.id,
+        playerId: card.playerId,
+        category,
+        pickNumber: pickCount + 1,
+      },
+    });
+
+    await tx.userSquad.upsert({
+      where: { participantId: participant.id },
+      update: { totalDrafted: { increment: 1 } },
+      create: { roomId, participantId: participant.id, totalDrafted: 1 },
+    });
+
+    const turnCount = await tx.draftTurn.count({ where: { roomId } });
+    await tx.draftTurn.create({
+      data: {
+        roomId,
+        participantId: participant.id,
+        category,
+        turnNumber: turnCount + 1,
+        action: 'PICK',
+        cardId: card.id,
+      },
+    });
+
+    const nextTurnIndex = await computeNextTurnIndex(
+      tx,
+      roomId,
+      category,
+      room.participants,
+      room.currentTurnIndex
+    );
+
+    await tx.room.update({
+      where: { id: roomId },
+      data: {
+        currentTurnIndex: nextTurnIndex,
+        turnStartedAt: new Date(),
+      },
+    });
+
+    return { pickedCard: card, category };
+  });
+}
+
+export async function passTurn(roomId: string, userId: string, isTimeout = false) {
+  return prisma.$transaction(async (tx) => {
+    const room = await tx.room.findUnique({
+      where: { id: roomId },
+      include: {
+        settings: true,
+        participants: { orderBy: { draftOrder: 'asc' } },
+      },
+    });
+    if (!room || !room.settings) throw new Error('Room not found');
+    if (room.status !== 'DRAFTING' || !room.currentCategory) throw new Error('Draft is not active');
+
+    const category = room.currentCategory as DraftCategory;
+    const participant = room.participants.find((p) => p.userId === userId);
+    if (!participant) throw new Error('Participant not found');
+
+    const alreadyReady = await tx.nextSetApproval.findUnique({
+      where: { roomId_participantId_category: { roomId, participantId: participant.id, category } },
+    });
+    if (alreadyReady) throw new Error('You have already finalized this category.');
+
+    const activeParticipant = room.participants[room.currentTurnIndex];
+    if (!activeParticipant || activeParticipant.id !== participant.id) {
+      throw new Error(`Not your turn. Current turn: ${activeParticipant?.displayName}`);
+    }
+
+    const passRecord = await tx.passUsage.upsert({
+      where: { roomId_participantId_category: { roomId, participantId: participant.id, category } },
+      update: {},
+      create: {
+        roomId,
+        participantId: participant.id,
+        category,
+        passesUsed: 0,
+        passLimit: room.settings.passLimit,
+      },
+    });
+
+    if (!isTimeout && passRecord.passesUsed >= passRecord.passLimit) {
+      throw new Error('No passes remaining in this category. Pick a card or confirm Next Set.');
+    }
+
+    if (passRecord.passesUsed < passRecord.passLimit) {
+      await tx.passUsage.update({
+        where: { id: passRecord.id },
+        data: { passesUsed: { increment: 1 } },
+      });
+    }
+
+    const turnCount = await tx.draftTurn.count({ where: { roomId } });
+    await tx.draftTurn.create({
+      data: {
+        roomId,
+        participantId: participant.id,
+        category,
+        turnNumber: turnCount + 1,
+        action: isTimeout ? 'TIMEOUT_PASS' : 'PASS',
+      },
+    });
+
+    const nextTurnIndex = await computeNextTurnIndex(
+      tx,
+      roomId,
+      category,
+      room.participants,
+      room.currentTurnIndex
+    );
+
+    await tx.room.update({
+      where: { id: roomId },
+      data: {
+        currentTurnIndex: nextTurnIndex,
+        turnStartedAt: new Date(),
+      },
+    });
+
+    return { passedBy: participant.displayName, category };
+  });
+}
+
+export async function confirmNextSet(roomId: string, userId: string) {
+  return prisma.$transaction(async (tx) => {
+    const room = await tx.room.findUnique({
+      where: { id: roomId },
+      include: {
+        settings: true,
+        participants: { orderBy: { draftOrder: 'asc' } },
+      },
+    });
+    if (!room || !room.settings) throw new Error('Room not found');
+    if (room.status !== 'DRAFTING' || !room.currentCategory) throw new Error('Draft is not active');
+
+    const category = room.currentCategory as DraftCategory;
+    const participant = room.participants.find((p) => p.userId === userId);
+    if (!participant) throw new Error('Participant not found');
+
+    const existing = await tx.nextSetApproval.findUnique({
+      where: { roomId_participantId_category: { roomId, participantId: participant.id, category } },
+    });
+    if (!existing) {
+      await tx.nextSetApproval.create({
+        data: { roomId, participantId: participant.id, category },
+      });
+
+      const turnCount = await tx.draftTurn.count({ where: { roomId } });
+      await tx.draftTurn.create({
+        data: {
+          roomId,
+          participantId: participant.id,
+          category,
+          turnNumber: turnCount + 1,
+          action: 'NEXT_SET',
+        },
+      });
+    }
+
+    const approvals = await tx.nextSetApproval.findMany({
+      where: { roomId, category },
+    });
+
+    const allApproved = approvals.length >= room.participants.length;
+    if (allApproved) {
+      await tx.draftCategoryState.update({
+        where: { roomId_category: { roomId, category } },
+        data: { status: 'COMPLETED', completedAt: new Date() },
+      });
+
+      const nextCat = getNextCategory(category);
+      if (nextCat) {
+        await tx.draftCategoryState.update({
+          where: { roomId_category: { roomId, category: nextCat } },
+          data: { status: 'ACTIVE', startedAt: new Date() },
+        });
+
+        // Fresh pass allowance for every participant in the new category
+        for (const p of room.participants) {
+          await tx.passUsage.upsert({
+            where: { roomId_participantId_category: { roomId, participantId: p.id, category: nextCat } },
+            update: { passesUsed: 0, passLimit: room.settings.passLimit },
+            create: {
+              roomId,
+              participantId: p.id,
+              category: nextCat,
+              passesUsed: 0,
+              passLimit: room.settings.passLimit,
+            },
+          });
+        }
+
+        await tx.room.update({
+          where: { id: roomId },
+          data: {
+            currentCategory: nextCat,
+            currentTurnIndex: 0,
+            turnStartedAt: new Date(),
+          },
+        });
+
+        return { unlockedCategory: nextCat, completedDraft: false, approvalCount: approvals.length, totalParticipants: room.participants.length };
+      } else {
+        // All 4 categories finished -> Unlock Squad Builder
+        await tx.room.update({
+          where: { id: roomId },
+          data: {
+            status: 'SQUAD_BUILDER',
+            currentCategory: null,
+            turnStartedAt: null,
+          },
+        });
+        return { unlockedCategory: null, completedDraft: true, approvalCount: approvals.length, totalParticipants: room.participants.length };
+      }
+    } else {
+      // If it was this participant's turn, advance turn to next non-ready participant
+      const activeParticipant = room.participants[room.currentTurnIndex];
+      if (activeParticipant && activeParticipant.id === participant.id) {
+        const nextTurnIndex = await computeNextTurnIndex(
+          tx,
+          roomId,
+          category,
+          room.participants,
+          room.currentTurnIndex
+        );
+        await tx.room.update({
+          where: { id: roomId },
+          data: { currentTurnIndex: nextTurnIndex, turnStartedAt: new Date() },
+        });
+      }
+      return { unlockedCategory: null, completedDraft: false, approvalCount: approvals.length, totalParticipants: room.participants.length };
+    }
+  });
+}
+
+export async function validateAndSubmitPlayingXI(
+  roomId: string,
+  userId: string,
+  payload: {
+    teamName: string;
+    captainPlayerId: string;
+    viceCaptainPlayerId: string;
+    wicketkeeperPlayerId: string;
+    slots: Array<{
+      playerId: string;
+      battingOrder: number;
+      fieldZone: string;
+      posX: number;
+      posY: number;
+    }>;
+  }
+) {
+  const room = await prisma.room.findUnique({
+    where: { id: roomId },
+    include: { settings: true, participants: true },
+  });
+  if (!room || !room.settings) throw new Error('Room not found');
+  if (room.status !== 'SQUAD_BUILDER' && room.status !== 'COMPLETED') {
+    throw new Error('Squad Builder is not unlocked yet. Complete all four draft categories first.');
+  }
+
+  const participant = room.participants.find((p) => p.userId === userId);
+  if (!participant) throw new Error('You are not a participant in this room');
+
+  const slots = payload.slots || [];
+  if (slots.length !== 11) {
+    throw new Error(`Playing XI must contain exactly 11 players (received ${slots.length}).`);
+  }
+
+  const playerIds = slots.map((s) => s.playerId);
+  if (new Set(playerIds).size !== 11) {
+    throw new Error('Duplicate players are not allowed in the Playing XI.');
+  }
+
+  const owned = await prisma.draftCardOwnership.findMany({
+    where: { roomId, participantId: participant.id, playerId: { in: playerIds } },
+    include: { player: true },
+  });
+  if (owned.length !== 11) {
+    throw new Error('All 11 players must be drafted players owned by you in this room.');
+  }
+
+  if (!playerIds.includes(payload.captainPlayerId)) {
+    throw new Error('Captain must be one of your selected 11 players.');
+  }
+  if (!playerIds.includes(payload.viceCaptainPlayerId)) {
+    throw new Error('Vice-captain must be one of your selected 11 players.');
+  }
+  if (payload.captainPlayerId === payload.viceCaptainPlayerId) {
+    throw new Error('Vice-captain must be a different player from the Captain.');
+  }
+  if (!playerIds.includes(payload.wicketkeeperPlayerId)) {
+    throw new Error('Designated Wicketkeeper must be one of your selected 11 players.');
+  }
+
+  // Enforce room composition rules
+  const rules = parseJsonSafe<CompositionRules>(room.settings.compositionRules, DEFAULT_COMPOSITION_RULES);
+  const counts = { BATTER: 0, ALL_ROUNDER: 0, BOWLER: 0, WICKETKEEPER: 0 };
+  for (const o of owned) {
+    const cat = o.player.primaryCategory as DraftCategory;
+    if (cat in counts) counts[cat]++;
+  }
+  if (counts.BATTER < rules.minBatters) {
+    throw new Error(`Composition rule requires at least ${rules.minBatters} Batters (selected ${counts.BATTER}).`);
+  }
+  if (counts.ALL_ROUNDER < rules.minAllRounders) {
+    throw new Error(`Composition rule requires at least ${rules.minAllRounders} All-rounders (selected ${counts.ALL_ROUNDER}).`);
+  }
+  if (counts.BOWLER < rules.minBowlers) {
+    throw new Error(`Composition rule requires at least ${rules.minBowlers} Bowlers (selected ${counts.BOWLER}).`);
+  }
+  if (counts.WICKETKEEPER < rules.minWicketkeepers) {
+    throw new Error(`Composition rule requires at least ${rules.minWicketkeepers} Wicketkeepers (selected ${counts.WICKETKEEPER}).`);
+  }
+
+  const teamName = payload.teamName?.trim() || `${participant.displayName}'s Royal XI`;
+
+  await prisma.$transaction(async (tx) => {
+    const existing = await tx.playingXI.findUnique({ where: { participantId: participant.id } });
+    if (existing) {
+      await tx.playingXISlot.deleteMany({ where: { playingXIId: existing.id } });
+      await tx.playingXI.update({
+        where: { id: existing.id },
+        data: {
+          teamName,
+          captainPlayerId: payload.captainPlayerId,
+          viceCaptainPlayerId: payload.viceCaptainPlayerId,
+          wicketkeeperPlayerId: payload.wicketkeeperPlayerId,
+          submittedAt: new Date(),
+        },
+      });
+      for (const s of slots) {
+        await tx.playingXISlot.create({
+          data: {
+            playingXIId: existing.id,
+            playerId: s.playerId,
+            battingOrder: s.battingOrder,
+            fieldZone: s.fieldZone,
+            posX: s.posX,
+            posY: s.posY,
+          },
+        });
+      }
+    } else {
+      const created = await tx.playingXI.create({
+        data: {
+          roomId,
+          participantId: participant.id,
+          teamName,
+          captainPlayerId: payload.captainPlayerId,
+          viceCaptainPlayerId: payload.viceCaptainPlayerId,
+          wicketkeeperPlayerId: payload.wicketkeeperPlayerId,
+        },
+      });
+      for (const s of slots) {
+        await tx.playingXISlot.create({
+          data: {
+            playingXIId: created.id,
+            playerId: s.playerId,
+            battingOrder: s.battingOrder,
+            fieldZone: s.fieldZone,
+            posX: s.posX,
+            posY: s.posY,
+          },
+        });
+      }
+    }
+
+    const totalSubmitted = await tx.playingXI.count({ where: { roomId } });
+    if (totalSubmitted >= room.participants.length) {
+      await tx.room.update({ where: { id: roomId }, data: { status: 'COMPLETED' } });
+    }
+  });
+
+  return getRoomStateForUser(roomId, userId);
+}
+
+export async function getRoomStateForUser(roomId: string, userId?: string) {
+  const room = await prisma.room.findUnique({
+    where: { id: roomId },
+    include: {
+      settings: true,
+      participants: { orderBy: { draftOrder: 'asc' } },
+      categoryStates: { orderBy: { stageOrder: 'asc' } },
+      passUsages: true,
+      nextSetApprovals: true,
+      ownerships: {
+        include: {
+          player: { include: { image: true, stats: true } },
+        },
+        orderBy: { pickNumber: 'asc' },
+      },
+      playingXIs: {
+        include: {
+          slots: {
+            include: { player: { include: { image: true, stats: true } } },
+            orderBy: { battingOrder: 'asc' },
+          },
+        },
+      },
+    },
+  });
+
+  if (!room) return null;
+
+  const currentCat = room.currentCategory as DraftCategory | null;
+  const availableCards =
+    room.status === 'DRAFTING' && currentCat
+      ? await prisma.draftCardStack.findMany({
+          where: { roomId, category: currentCat, isPicked: false },
+          include: { player: { include: { image: true, stats: true } } },
+          orderBy: { stackOrder: 'asc' },
+        })
+      : [];
+
+  const totalRemainingInCategory = availableCards.length;
+  const currentParticipant = userId ? room.participants.find((p) => p.userId === userId) : undefined;
+  const activeTurnParticipant = room.status === 'DRAFTING' ? room.participants[room.currentTurnIndex] || null : null;
+
+  const participantSummaries = room.participants.map((p) => {
+    const ownedInRoom = room.ownerships.filter((o) => o.participantId === p.id);
+    const passRecord = currentCat
+      ? room.passUsages.find((pu) => pu.participantId === p.id && pu.category === currentCat)
+      : undefined;
+    const isNextSetReady = currentCat
+      ? room.nextSetApprovals.some((a) => a.participantId === p.id && a.category === currentCat)
+      : false;
+    const hasSubmittedXI = room.playingXIs.some((xi) => xi.participantId === p.id);
+
+    const passLimit = passRecord?.passLimit ?? room.settings?.passLimit ?? 3;
+    const passesUsed = passRecord?.passesUsed ?? 0;
+
+    return {
+      id: p.id,
+      userId: p.userId,
+      displayName: p.displayName,
+      avatarSeed: p.avatarSeed,
+      isAdmin: p.isAdmin,
+      isReady: p.isReady,
+      isConnected: p.isConnected,
+      draftOrder: p.draftOrder,
+      pickedCount: ownedInRoom.length,
+      categoryCounts: {
+        BATTER: ownedInRoom.filter((o) => o.category === 'BATTER').length,
+        ALL_ROUNDER: ownedInRoom.filter((o) => o.category === 'ALL_ROUNDER').length,
+        BOWLER: ownedInRoom.filter((o) => o.category === 'BOWLER').length,
+        WICKETKEEPER: ownedInRoom.filter((o) => o.category === 'WICKETKEEPER').length,
+      },
+      passesRemaining: Math.max(0, passLimit - passesUsed),
+      passesUsed,
+      passLimit,
+      isNextSetReady,
+      hasSubmittedXI,
+    };
+  });
+
+  // Privacy guard (Section 12): Only send current user's own drafted players during DRAFTING;
+  // full gallery of submitted Playing XIs is visible once teams are submitted / Squad Builder+Completed.
+  const myDraftedCards = currentParticipant
+    ? room.ownerships
+        .filter((o) => o.participantId === currentParticipant.id)
+        .map((o) => ({
+          ownershipId: o.id,
+          cardId: o.cardId,
+          category: o.category,
+          pickNumber: o.pickNumber,
+          player: o.player,
+        }))
+    : [];
+
+  const galleryTeams =
+    room.status === 'SQUAD_BUILDER' || room.status === 'COMPLETED'
+      ? room.playingXIs.map((xi) => {
+          const owner = room.participants.find((p) => p.id === xi.participantId);
+          return {
+            id: xi.id,
+            participantId: xi.participantId,
+            ownerName: owner?.displayName || 'Unknown',
+            ownerAvatar: owner?.avatarSeed || '1',
+            teamName: xi.teamName,
+            captainPlayerId: xi.captainPlayerId,
+            viceCaptainPlayerId: xi.viceCaptainPlayerId,
+            wicketkeeperPlayerId: xi.wicketkeeperPlayerId,
+            submittedAt: xi.submittedAt,
+            slots: xi.slots,
+          };
+        })
+      : [];
+
+  const approvalCount = currentCat
+    ? room.nextSetApprovals.filter((a) => a.category === currentCat).length
+    : 0;
+
+  return {
+    room: {
+      id: room.id,
+      code: room.code,
+      name: room.name,
+      adminUserId: room.adminUserId,
+      status: room.status,
+      currentCategory: room.currentCategory,
+      currentTurnIndex: room.currentTurnIndex,
+      turnStartedAt: room.turnStartedAt,
+      configLocked: room.configLocked,
+    },
+    settings: room.settings
+      ? {
+          ...room.settings,
+          playerPoolCountries: parseJsonSafe<string[] | 'ALL'>(room.settings.playerPoolCountries, 'ALL'),
+          playerPoolEras: parseJsonSafe<string[] | 'ALL'>(room.settings.playerPoolEras, 'ALL'),
+          compositionRules: parseJsonSafe<CompositionRules>(room.settings.compositionRules, DEFAULT_COMPOSITION_RULES),
+        }
+      : null,
+    participants: participantSummaries,
+    me: currentParticipant ? participantSummaries.find((p) => p.id === currentParticipant.id) || null : null,
+    activeTurnParticipantId: activeTurnParticipant?.id || null,
+    activeTurnUserId: activeTurnParticipant?.userId || null,
+    categoryStates: room.categoryStates,
+    availableCards,
+    totalRemainingInCategory,
+    approvalCount,
+    myDraftedCards,
+    galleryTeams,
+  };
+}
+

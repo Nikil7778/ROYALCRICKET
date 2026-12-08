@@ -1,0 +1,15 @@
+{
+  "name": "royal-cricket-draft-arena",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Royal Cricket Draft Arena - International Cricket Card Drafting & Multiplayer Team Building Platform",
+  "scripts": {
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "build:backend": "npm --prefix backend run build",
+    "seed": "npm --prefix backend run seed",
+    "test": "node --max-old-space-size=256 tests/run-all.mjs"
+  }
+}
+

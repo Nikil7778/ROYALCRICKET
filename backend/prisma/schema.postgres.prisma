@@ -1,0 +1,297 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id           String   @id @default(uuid())
+  displayName  String
+  avatarSeed   String
+  sessionToken String   @unique
+  isAdmin      Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  hostedRooms  Room[]            @relation("RoomAdmin")
+  participants RoomParticipant[]
+}
+
+model Room {
+  id                  String   @id @default(uuid())
+  code                String   @unique
+  name                String
+  adminUserId         String
+  status              String   @default("LOBBY")
+  currentCategory     String?
+  currentTurnIndex    Int      @default(0)
+  turnStartedAt       DateTime?
+  configLocked        Boolean  @default(false)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  admin           User                 @relation("RoomAdmin", fields: [adminUserId], references: [id])
+  settings        RoomSettings?
+  participants    RoomParticipant[]
+  categoryStates  DraftCategoryState[]
+  cardStacks      DraftCardStack[]
+  ownerships      DraftCardOwnership[]
+  turns           DraftTurn[]
+  passUsages      PassUsage[]
+  nextSetApprovals NextSetApproval[]
+  squads          UserSquad[]
+  playingXIs      PlayingXI[]
+}
+
+model RoomSettings {
+  id                      String   @id @default(uuid())
+  roomId                  String   @unique
+  maxUsers                Int      @default(4)
+  passLimit               Int      @default(3)
+  draftTimerSeconds       Int      @default(30)
+  timerTimeoutPolicy      String   @default("AUTO_PASS")
+  squadSize               Int      @default(11)
+  allowDuplicateOwnership Boolean  @default(false)
+  playerPoolCountries     String   @default("ALL")
+  playerPoolEras          String   @default("ALL")
+  playerPoolActiveStatus  String   @default("ALL")
+  compositionRules        String   @default("{\"minBatters\":3,\"minAllRounders\":1,\"minBowlers\":3,\"minWicketkeepers\":1}")
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+}
+
+model RoomParticipant {
+  id            String   @id @default(uuid())
+  roomId        String
+  userId        String
+  displayName   String
+  avatarSeed    String
+  isAdmin       Boolean  @default(false)
+  isReady       Boolean  @default(false)
+  isConnected   Boolean  @default(true)
+  draftOrder    Int
+  joinedAt      DateTime @default(now())
+  lastSeenAt    DateTime @default(now())
+
+  room             Room                 @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  user             User                 @relation(fields: [userId], references: [id])
+  ownerships       DraftCardOwnership[]
+  turns            DraftTurn[]
+  passUsages       PassUsage[]
+  nextSetApprovals NextSetApproval[]
+  squad            UserSquad?
+  playingXI        PlayingXI?
+
+  @@unique([roomId, userId])
+}
+
+model Player {
+  id                 String   @id @default(uuid())
+  slug               String   @unique
+  fullName           String
+  country            String
+  countryCode        String
+  countryFlag        String
+  primaryCategory    String
+  secondaryRole      String?
+  battingStyle       String?
+  bowlingStyle       String?
+  activeStatus       String
+  cricketEra         String
+  dateOfBirth        String?
+  internationalDebut String?
+  rarity             String   @default("RARE")
+  specialTag         String?
+  isActiveInPool     Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  image       PlayerImage?
+  stats       PlayerStats?
+  cardStacks  DraftCardStack[]
+  ownerships  DraftCardOwnership[]
+  xiSlots     PlayingXISlot[]
+}
+
+model PlayerImage {
+  id               String   @id @default(uuid())
+  playerId         String   @unique
+  imageUrl         String?
+  localAssetPath   String?
+  imageSource      String?
+  imageAttribution String?
+  status           String   @default("AVAILABLE")
+  updatedAt        DateTime @updatedAt
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+}
+
+model PlayerStats {
+  id             String  @id @default(uuid())
+  playerId       String  @unique
+  overallRating  Int
+  battingRating  Int
+  bowlingRating  Int
+  fieldingRating Int
+  strikeRate     Float?
+  economyRate    Float?
+  testMatches    Int?
+  testRuns       Int?
+  testBatAvg     Float?
+  testWickets    Int?
+  testBowlAvg    Float?
+  odiMatches     Int?
+  odiRuns        Int?
+  odiBatAvg      Float?
+  odiWickets     Int?
+  odiBowlAvg     Float?
+  t20iMatches    Int?
+  t20iRuns       Int?
+  t20iBatAvg     Float?
+  t20iWickets    Int?
+  t20iBowlAvg    Float?
+  statsSource    String?
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+}
+
+model DraftCategoryState {
+  id          String    @id @default(uuid())
+  roomId      String
+  category    String
+  stageOrder  Int
+  status      String    @default("LOCKED")
+  totalCards  Int
+  startedAt   DateTime?
+  completedAt DateTime?
+
+  room Room @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, category])
+}
+
+model DraftCardStack {
+  id         String  @id @default(uuid())
+  roomId     String
+  category   String
+  playerId   String
+  stackOrder Int
+  isPicked   Boolean @default(false)
+
+  room      Room                 @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  player    Player               @relation(fields: [playerId], references: [id])
+  ownership DraftCardOwnership?
+
+  @@unique([roomId, playerId])
+  @@index([roomId, category, isPicked])
+}
+
+model DraftCardOwnership {
+  id            String   @id @default(uuid())
+  roomId        String
+  participantId String
+  cardId        String   @unique
+  playerId      String
+  category      String
+  pickNumber    Int
+  pickedAt      DateTime @default(now())
+
+  room        Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  participant RoomParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  card        DraftCardStack  @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  player      Player          @relation(fields: [playerId], references: [id])
+
+  @@unique([roomId, playerId])
+}
+
+model DraftTurn {
+  id            String   @id @default(uuid())
+  roomId        String
+  participantId String
+  category      String
+  turnNumber    Int
+  action        String
+  cardId        String?
+  createdAt     DateTime @default(now())
+
+  room        Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  participant RoomParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+}
+
+model PassUsage {
+  id            String @id @default(uuid())
+  roomId        String
+  participantId String
+  category      String
+  passesUsed    Int    @default(0)
+  passLimit     Int
+
+  room        Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  participant RoomParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, participantId, category])
+}
+
+model NextSetApproval {
+  id            String   @id @default(uuid())
+  roomId        String
+  participantId String
+  category      String
+  approvedAt    DateTime @default(now())
+
+  room        Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  participant RoomParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, participantId, category])
+}
+
+model UserSquad {
+  id            String   @id @default(uuid())
+  roomId        String
+  participantId String   @unique
+  totalDrafted  Int      @default(0)
+  updatedAt     DateTime @updatedAt
+
+  room        Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  participant RoomParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+}
+
+model PlayingXI {
+  id                     String   @id @default(uuid())
+  roomId                 String
+  participantId          String   @unique
+  teamName               String
+  captainPlayerId        String
+  viceCaptainPlayerId    String
+  wicketkeeperPlayerId   String
+  formationTheme         String   @default("ROYAL_CLASSIC")
+  submittedAt            DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  room        Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  participant RoomParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  slots       PlayingXISlot[]
+}
+
+model PlayingXISlot {
+  id           String @id @default(uuid())
+  playingXIId  String
+  playerId     String
+  battingOrder Int
+  fieldZone    String
+  posX         Float
+  posY         Float
+
+  playingXI PlayingXI @relation(fields: [playingXIId], references: [id], onDelete: Cascade)
+  player    Player    @relation(fields: [playerId], references: [id])
+
+  @@unique([playingXIId, playerId])
+  @@unique([playingXIId, battingOrder])
+}
+
