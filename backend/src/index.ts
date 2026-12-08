@@ -132,6 +132,14 @@ if (fs.existsSync(frontendDist)) {
     }
     res.sendFile(path.join(frontendDist, 'index.html'));
   });
+} else {
+  app.get('/', (_req: Request, res: Response) => {
+    res.json({
+      service: 'royal-cricket-draft-arena-api',
+      status: 'running',
+      health: '/health',
+    });
+  });
 }
 
 initSocketHandlers(io);
