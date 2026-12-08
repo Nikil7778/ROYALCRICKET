@@ -4,86 +4,95 @@ import { prisma } from './db.js';
 
 export async function seedIfEmpty() {
   const existingCount = await prisma.player.count();
-  if (existingCount > 0) {
+  const seedPath = path.resolve(process.cwd(), 'prisma', 'seed-players.json');
+  if (!fs.existsSync(seedPath)) {
+    console.warn(`Seed file not found at ${seedPath}. Skipping seed.`);
+    return { skipped: true, existingCount };
+  }
+
+  const players = JSON.parse(fs.readFileSync(seedPath, 'utf-8')) as any[];
+  if (existingCount >= players.length) {
     console.log(`Database already has ${existingCount} players. Skipping initial seed.`);
     return { skipped: true, existingCount };
   }
 
-  const seedPath = path.resolve(process.cwd(), 'prisma', 'seed-players.json');
-  if (!fs.existsSync(seedPath)) {
-    console.warn(`Seed file not found at ${seedPath}. Skipping seed.`);
-    return { skipped: true, existingCount: 0 };
-  }
+  console.log(`Database has ${existingCount}/${players.length} players. Running fast idempotent batch seed...`);
 
-  const players = JSON.parse(fs.readFileSync(seedPath, 'utf-8')) as any[];
-  console.log(`Empty player pool detected. Seeding ${players.length} verified international cricketers...`);
+  // 1. Batch insert Players (skipDuplicates preserves any existing rows)
+  await prisma.player.createMany({
+    skipDuplicates: true,
+    data: players.map((p) => ({
+      slug: p.slug,
+      fullName: p.fullName,
+      country: p.country,
+      countryCode: p.countryCode,
+      countryFlag: p.countryFlag,
+      primaryCategory: p.primaryCategory,
+      secondaryRole: p.secondaryRole,
+      battingStyle: p.battingStyle,
+      bowlingStyle: p.bowlingStyle,
+      activeStatus: p.activeStatus,
+      cricketEra: p.cricketEra,
+      dateOfBirth: p.dateOfBirth,
+      internationalDebut: p.internationalDebut,
+      rarity: p.rarity,
+      specialTag: p.specialTag,
+      isActiveInPool: true,
+    })),
+  });
 
-  let created = 0;
+  // 2. Map slugs -> IDs
+  const dbPlayers = await prisma.player.findMany({ select: { id: true, slug: true } });
+  const idBySlug = new Map(dbPlayers.map((r) => [r.slug, r.id]));
+
+  // 3. Batch insert PlayerImages & PlayerStats (skipDuplicates preserves existing rows)
+  const imageRows: any[] = [];
+  const statsRows: any[] = [];
   for (const p of players) {
-    await prisma.player.upsert({
-      where: { slug: p.slug },
-      update: {},
-      create: {
-        slug: p.slug,
-        fullName: p.fullName,
-        country: p.country,
-        countryCode: p.countryCode,
-        countryFlag: p.countryFlag,
-        primaryCategory: p.primaryCategory,
-        secondaryRole: p.secondaryRole,
-        battingStyle: p.battingStyle,
-        bowlingStyle: p.bowlingStyle,
-        activeStatus: p.activeStatus,
-        cricketEra: p.cricketEra,
-        dateOfBirth: p.dateOfBirth,
-        internationalDebut: p.internationalDebut,
-        rarity: p.rarity,
-        specialTag: p.specialTag,
-        isActiveInPool: true,
-        image: {
-          create: {
-            imageUrl: p.image?.imageUrl || null,
-            imageSource: p.image?.imageSource || null,
-            imageAttribution: p.image?.imageAttribution || null,
-            status: p.image?.status || (p.image?.imageUrl ? 'AVAILABLE' : 'UNAVAILABLE'),
-          },
-        },
-        stats: {
-          create: {
-            overallRating: p.stats.overallRating,
-            battingRating: p.stats.battingRating,
-            bowlingRating: p.stats.bowlingRating,
-            fieldingRating: p.stats.fieldingRating,
-            strikeRate: p.stats.strikeRate ?? null,
-            economyRate: p.stats.economyRate ?? null,
-            testMatches: p.stats.testMatches ?? null,
-            testRuns: p.stats.testRuns ?? null,
-            testBatAvg: p.stats.testBatAvg ?? null,
-            testWickets: p.stats.testWickets ?? null,
-            testBowlAvg: p.stats.testBowlAvg ?? null,
-            odiMatches: p.stats.odiMatches ?? null,
-            odiRuns: p.stats.odiRuns ?? null,
-            odiBatAvg: p.stats.odiBatAvg ?? null,
-            odiWickets: p.stats.odiWickets ?? null,
-            odiBowlAvg: p.stats.odiBowlAvg ?? null,
-            t20iMatches: p.stats.t20iMatches ?? null,
-            t20iRuns: p.stats.t20iRuns ?? null,
-            t20iBatAvg: p.stats.t20iBatAvg ?? null,
-            t20iWickets: p.stats.t20iWickets ?? null,
-            t20iBowlAvg: p.stats.t20iBowlAvg ?? null,
-            statsSource: p.stats.statsSource || null,
-          },
-        },
-      },
+    const playerId = idBySlug.get(p.slug);
+    if (!playerId) continue;
+    imageRows.push({
+      playerId,
+      imageUrl: p.image?.imageUrl || null,
+      imageSource: p.image?.imageSource || null,
+      imageAttribution: p.image?.imageAttribution || null,
+      status: p.image?.status || (p.image?.imageUrl ? 'AVAILABLE' : 'UNAVAILABLE'),
     });
-    created++;
+    statsRows.push({
+      playerId,
+      overallRating: p.stats.overallRating,
+      battingRating: p.stats.battingRating,
+      bowlingRating: p.stats.bowlingRating,
+      fieldingRating: p.stats.fieldingRating,
+      strikeRate: p.stats.strikeRate ?? null,
+      economyRate: p.stats.economyRate ?? null,
+      testMatches: p.stats.testMatches ?? null,
+      testRuns: p.stats.testRuns ?? null,
+      testBatAvg: p.stats.testBatAvg ?? null,
+      testWickets: p.stats.testWickets ?? null,
+      testBowlAvg: p.stats.testBowlAvg ?? null,
+      odiMatches: p.stats.odiMatches ?? null,
+      odiRuns: p.stats.odiRuns ?? null,
+      odiBatAvg: p.stats.odiBatAvg ?? null,
+      odiWickets: p.stats.odiWickets ?? null,
+      odiBowlAvg: p.stats.odiBowlAvg ?? null,
+      t20iMatches: p.stats.t20iMatches ?? null,
+      t20iRuns: p.stats.t20iRuns ?? null,
+      t20iBatAvg: p.stats.t20iBatAvg ?? null,
+      t20iWickets: p.stats.t20iWickets ?? null,
+      t20iBowlAvg: p.stats.t20iBowlAvg ?? null,
+      statsSource: p.stats.statsSource || null,
+    });
   }
 
-  console.log(`Initial production seed complete: ${created} players inserted.`);
-  return { skipped: false, created };
+  await prisma.playerImage.createMany({ skipDuplicates: true, data: imageRows });
+  await prisma.playerStats.createMany({ skipDuplicates: true, data: statsRows });
+
+  const finalCount = await prisma.player.count();
+  console.log(`Production seed complete. Total players in database: ${finalCount}`);
+  return { skipped: false, created: finalCount - existingCount, total: finalCount };
 }
 
-// Allow running directly as `node dist/seedRunner.js`
 const isDirect = process.argv[1]?.endsWith('seedRunner.js') || process.argv[1]?.endsWith('seedRunner.ts');
 if (isDirect) {
   seedIfEmpty()
