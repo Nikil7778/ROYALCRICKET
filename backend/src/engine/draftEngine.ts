@@ -653,7 +653,7 @@ export async function validateAndSubmitPlayingXI(
   return getRoomStateForUser(roomId, userId);
 }
 
-export async function getRoomStateForUser(roomId: string, userId?: string) {
+export async function fetchRoomSnapshot(roomId: string) {
   const room = await prisma.room.findUnique({
     where: { id: roomId },
     include: {
@@ -692,7 +692,6 @@ export async function getRoomStateForUser(roomId: string, userId?: string) {
       : [];
 
   const totalRemainingInCategory = availableCards.length;
-  const currentParticipant = userId ? room.participants.find((p) => p.userId === userId) : undefined;
   const activeTurnParticipant = room.status === 'DRAFTING' ? room.participants[room.currentTurnIndex] || null : null;
 
   const participantSummaries = room.participants.map((p) => {
@@ -732,20 +731,6 @@ export async function getRoomStateForUser(roomId: string, userId?: string) {
     };
   });
 
-  // Privacy guard (Section 12): Only send current user's own drafted players during DRAFTING;
-  // full gallery of submitted Playing XIs is visible once teams are submitted / Squad Builder+Completed.
-  const myDraftedCards = currentParticipant
-    ? room.ownerships
-        .filter((o) => o.participantId === currentParticipant.id)
-        .map((o) => ({
-          ownershipId: o.id,
-          cardId: o.cardId,
-          category: o.category,
-          pickNumber: o.pickNumber,
-          player: o.player,
-        }))
-    : [];
-
   const galleryTeams =
     room.status === 'SQUAD_BUILDER' || room.status === 'COMPLETED'
       ? room.playingXIs.map((xi) => {
@@ -768,6 +753,46 @@ export async function getRoomStateForUser(roomId: string, userId?: string) {
   const approvalCount = currentCat
     ? room.nextSetApprovals.filter((a) => a.category === currentCat).length
     : 0;
+
+  return {
+    room,
+    participantSummaries,
+    activeTurnParticipant,
+    availableCards,
+    totalRemainingInCategory,
+    approvalCount,
+    galleryTeams,
+  };
+}
+
+export function projectRoomStateForUser(
+  snapshot: NonNullable<Awaited<ReturnType<typeof fetchRoomSnapshot>>>,
+  userId?: string
+) {
+  const {
+    room,
+    participantSummaries,
+    activeTurnParticipant,
+    availableCards,
+    totalRemainingInCategory,
+    approvalCount,
+    galleryTeams,
+  } = snapshot;
+
+  const currentParticipant = userId ? room.participants.find((p) => p.userId === userId) : undefined;
+
+  // Privacy guard (Section 12): Only send current user's own drafted players during DRAFTING
+  const myDraftedCards = currentParticipant
+    ? room.ownerships
+        .filter((o) => o.participantId === currentParticipant.id)
+        .map((o) => ({
+          ownershipId: o.id,
+          cardId: o.cardId,
+          category: o.category,
+          pickNumber: o.pickNumber,
+          player: o.player,
+        }))
+    : [];
 
   return {
     room: {
@@ -800,5 +825,11 @@ export async function getRoomStateForUser(roomId: string, userId?: string) {
     myDraftedCards,
     galleryTeams,
   };
+}
+
+export async function getRoomStateForUser(roomId: string, userId?: string) {
+  const snapshot = await fetchRoomSnapshot(roomId);
+  if (!snapshot) return null;
+  return projectRoomStateForUser(snapshot, userId);
 }
 

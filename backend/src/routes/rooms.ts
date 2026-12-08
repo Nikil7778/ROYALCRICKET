@@ -7,6 +7,7 @@ import {
   getRoomStateForUser,
   passTurn,
   pickCard,
+  projectRoomStateForUser,
   startDraftForRoom,
   validateAndSubmitPlayingXI,
 } from '../engine/draftEngine.js';
@@ -315,8 +316,8 @@ roomsRouter.post('/:code/pick', requireUser, async (req: AuthenticatedRequest, r
       return;
     }
     const result = await pickCard(room.id, req.user!.id, String(req.body?.cardId || ''));
-    await broadcastRoomState(room.id, { type: 'CARD_PICKED', category: result.category });
-    const state = await getRoomStateForUser(room.id, req.user!.id);
+    const snapshot = await broadcastRoomState(room.id, { type: 'CARD_PICKED', category: result.category });
+    const state = snapshot ? projectRoomStateForUser(snapshot, req.user!.id) : await getRoomStateForUser(room.id, req.user!.id);
     res.json({ state });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Failed to pick card.' });
@@ -332,8 +333,8 @@ roomsRouter.post('/:code/pass', requireUser, async (req: AuthenticatedRequest, r
       return;
     }
     const result = await passTurn(room.id, req.user!.id);
-    await broadcastRoomState(room.id, { type: 'TURN_PASSED', by: result.passedBy });
-    const state = await getRoomStateForUser(room.id, req.user!.id);
+    const snapshot = await broadcastRoomState(room.id, { type: 'TURN_PASSED', by: result.passedBy });
+    const state = snapshot ? projectRoomStateForUser(snapshot, req.user!.id) : await getRoomStateForUser(room.id, req.user!.id);
     res.json({ state });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Failed to pass turn.' });
@@ -349,11 +350,11 @@ roomsRouter.post('/:code/next-set', requireUser, async (req: AuthenticatedReques
       return;
     }
     const result = await confirmNextSet(room.id, req.user!.id);
-    await broadcastRoomState(room.id, {
+    const snapshot = await broadcastRoomState(room.id, {
       type: result.completedDraft ? 'DRAFT_COMPLETED' : result.unlockedCategory ? 'CATEGORY_UNLOCKED' : 'NEXT_SET_APPROVED',
       unlockedCategory: result.unlockedCategory,
     });
-    const state = await getRoomStateForUser(room.id, req.user!.id);
+    const state = snapshot ? projectRoomStateForUser(snapshot, req.user!.id) : await getRoomStateForUser(room.id, req.user!.id);
     res.json({ state, result });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Failed to confirm Next Set.' });

@@ -2,13 +2,15 @@ import { Server as SocketServer, Socket } from 'socket.io';
 import { prisma } from './db.js';
 import {
   confirmNextSet,
-  getRoomStateForUser,
+  fetchRoomSnapshot,
   passTurn,
   pickCard,
+  projectRoomStateForUser,
 } from './engine/draftEngine.js';
 
 let ioInstance: SocketServer | null = null;
 let timerInterval: NodeJS.Timeout | null = null;
+let timerBusy = false;
 
 export function stopSocketTimer() {
   if (timerInterval) {
@@ -21,24 +23,25 @@ export function setSocketServer(io: SocketServer) {
   ioInstance = io;
 }
 
-export async function broadcastRoomState(roomId: string, eventMeta?: Record<string, unknown>) {
-  if (!ioInstance) return;
-  const participants = await prisma.roomParticipant.findMany({
-    where: { roomId },
-    select: { userId: true },
-  });
+export async function broadcastRoomState(
+  roomId: string,
+  eventMeta?: Record<string, unknown>,
+  excludeUserId?: string
+) {
+  const snapshot = await fetchRoomSnapshot(roomId);
+  if (!snapshot) return null;
 
-  await Promise.all(
-    participants.map(async (p) => {
-      const state = await getRoomStateForUser(roomId, p.userId);
-      if (state) {
-        ioInstance!.to(`room:${roomId}:user:${p.userId}`).emit('room:state', {
-          state,
-          eventMeta: eventMeta || null,
-        });
-      }
-    })
-  );
+  if (ioInstance) {
+    for (const p of snapshot.room.participants) {
+      if (excludeUserId && p.userId === excludeUserId) continue;
+      const state = projectRoomStateForUser(snapshot, p.userId);
+      ioInstance.to(`room:${roomId}:user:${p.userId}`).emit('room:state', {
+        state,
+        eventMeta: eventMeta || null,
+      });
+    }
+  }
+  return snapshot;
 }
 
 export function initSocketHandlers(io: SocketServer) {
@@ -84,14 +87,20 @@ export function initSocketHandlers(io: SocketServer) {
         await socket.join(`room:${room.id}:user:${user.id}`);
         (socket as any).activeRoomId = room.id;
 
-        await prisma.roomParticipant.update({
-          where: { id: participant.id },
-          data: { isConnected: true, lastSeenAt: new Date() },
-        });
+        if (!participant.isConnected) {
+          await prisma.roomParticipant.update({
+            where: { id: participant.id },
+            data: { isConnected: true, lastSeenAt: new Date() },
+          });
+        }
 
-        const state = await getRoomStateForUser(room.id, user.id);
+        const snapshot = await broadcastRoomState(
+          room.id,
+          { type: 'PARTICIPANT_CONNECTED', userId: user.id },
+          user.id
+        );
+        const state = snapshot ? projectRoomStateForUser(snapshot, user.id) : null;
         cb?.({ ok: true, state });
-        await broadcastRoomState(room.id, { type: 'PARTICIPANT_CONNECTED', userId: user.id });
       } catch (err: any) {
         cb?.({ error: err?.message || 'Subscription failed' });
       }
@@ -145,12 +154,18 @@ export function initSocketHandlers(io: SocketServer) {
     });
   });
 
-  // Authoritative server-side draft turn timeout loop
+  // Authoritative server-side draft turn timeout loop (only inspects timed rooms, non-overlapping)
   if (!timerInterval) {
     timerInterval = setInterval(async () => {
+      if (timerBusy) return;
+      timerBusy = true;
       try {
         const activeRooms = await prisma.room.findMany({
-          where: { status: 'DRAFTING', turnStartedAt: { not: null } },
+          where: {
+            status: 'DRAFTING',
+            turnStartedAt: { not: null },
+            settings: { draftTimerSeconds: { gt: 0 } },
+          },
           include: {
             settings: true,
             participants: { orderBy: { draftOrder: 'asc' } },
@@ -193,8 +208,9 @@ export function initSocketHandlers(io: SocketServer) {
         }
       } catch {
         // ignore periodic tick error
+      } finally {
+        timerBusy = false;
       }
-    }, 1000);
+    }, 2500);
   }
 }
-
