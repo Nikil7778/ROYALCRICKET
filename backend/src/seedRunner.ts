@@ -18,28 +18,32 @@ export async function seedIfEmpty() {
 
   console.log(`Database has ${existingCount}/${players.length} players. Running fast idempotent batch seed...`);
 
-  // 1. Batch insert Players (skipDuplicates preserves any existing rows)
-  await prisma.player.createMany({
-    skipDuplicates: true,
-    data: players.map((p) => ({
-      slug: p.slug,
-      fullName: p.fullName,
-      country: p.country,
-      countryCode: p.countryCode,
-      countryFlag: p.countryFlag,
-      primaryCategory: p.primaryCategory,
-      secondaryRole: p.secondaryRole,
-      battingStyle: p.battingStyle,
-      bowlingStyle: p.bowlingStyle,
-      activeStatus: p.activeStatus,
-      cricketEra: p.cricketEra,
-      dateOfBirth: p.dateOfBirth,
-      internationalDebut: p.internationalDebut,
-      rarity: p.rarity,
-      specialTag: p.specialTag,
-      isActiveInPool: true,
-    })),
-  });
+  const createManyOpts = (data: any[]): any =>
+    process.env.DATABASE_URL?.startsWith('postgres') ? { skipDuplicates: true, data } : { data };
+
+  // 1. Batch insert Players (skipDuplicates preserves any existing rows on Postgres)
+  await prisma.player.createMany(
+    createManyOpts(
+      players.map((p) => ({
+        slug: p.slug,
+        fullName: p.fullName,
+        country: p.country,
+        countryCode: p.countryCode,
+        countryFlag: p.countryFlag,
+        primaryCategory: p.primaryCategory,
+        secondaryRole: p.secondaryRole,
+        battingStyle: p.battingStyle,
+        bowlingStyle: p.bowlingStyle,
+        activeStatus: p.activeStatus,
+        cricketEra: p.cricketEra,
+        dateOfBirth: p.dateOfBirth,
+        internationalDebut: p.internationalDebut,
+        rarity: p.rarity,
+        specialTag: p.specialTag,
+        isActiveInPool: true,
+      }))
+    )
+  );
 
   // 2. Map slugs -> IDs
   const dbPlayers = await prisma.player.findMany({ select: { id: true, slug: true } });
@@ -85,8 +89,8 @@ export async function seedIfEmpty() {
     });
   }
 
-  await prisma.playerImage.createMany({ skipDuplicates: true, data: imageRows });
-  await prisma.playerStats.createMany({ skipDuplicates: true, data: statsRows });
+  await prisma.playerImage.createMany(createManyOpts(imageRows));
+  await prisma.playerStats.createMany(createManyOpts(statsRows));
 
   const finalCount = await prisma.player.count();
   console.log(`Production seed complete. Total players in database: ${finalCount}`);

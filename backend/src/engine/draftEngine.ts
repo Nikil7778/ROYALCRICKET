@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { prisma } from '../db.js';
 import {
   calculateRequiredStacks,
@@ -129,6 +130,7 @@ export async function startDraftForRoom(roomId: string, adminUserId: string) {
     playerId: string;
     stackOrder: number;
     isPicked: boolean;
+    isDiscarded: boolean;
   }> = [];
   const categoryStateRows: Array<{
     roomId: string;
@@ -147,6 +149,7 @@ export async function startDraftForRoom(roomId: string, adminUserId: string) {
         playerId: pl.id,
         stackOrder: idx,
         isPicked: false,
+        isDiscarded: false,
       });
     });
     categoryStateRows.push({
@@ -198,6 +201,8 @@ export async function startDraftForRoom(roomId: string, adminUserId: string) {
           currentCategory: 'BATTER',
           currentTurnIndex: 0,
           turnStartedAt: new Date(),
+          currentRevealedCardId: null,
+          currentRevealedParticipantId: null,
           configLocked: true,
         },
       });
@@ -230,7 +235,97 @@ async function computeNextTurnIndex(
   return currentTurnIndex;
 }
 
-export async function pickCard(roomId: string, userId: string, cardId: string) {
+export async function revealMysteryCard(roomId: string, userId: string) {
+  return prisma.$transaction(
+    async (tx) => {
+      const room = await tx.room.findUnique({
+        where: { id: roomId },
+        include: {
+          settings: true,
+          participants: { orderBy: { draftOrder: 'asc' } },
+        },
+      });
+      if (!room || !room.settings) throw new Error('Room not found');
+      if (room.status !== 'DRAFTING' || !room.currentCategory) throw new Error('Draft is not currently active');
+
+      const category = room.currentCategory as DraftCategory;
+      const participant = room.participants.find((p) => p.userId === userId);
+      if (!participant) throw new Error('You are not a participant in this room');
+
+      const alreadyReady = await tx.nextSetApproval.findUnique({
+        where: { roomId_participantId_category: { roomId, participantId: participant.id, category } },
+      });
+      if (alreadyReady) {
+        throw new Error('You have already confirmed Next Set for this category.');
+      }
+
+      const activeParticipant = room.participants[room.currentTurnIndex];
+      if (!activeParticipant || activeParticipant.id !== participant.id) {
+        throw new Error(`It is currently ${activeParticipant?.displayName || 'another user'}'s turn.`);
+      }
+
+      // Idempotent restore if this participant already has a persisted revealed card
+      if (room.currentRevealedCardId && room.currentRevealedParticipantId === participant.id) {
+        const existingRevealed = await tx.draftCardStack.findUnique({
+          where: { id: room.currentRevealedCardId },
+          include: { player: { include: { image: true, stats: true } } },
+        });
+        if (
+          existingRevealed &&
+          existingRevealed.roomId === roomId &&
+          existingRevealed.category === category &&
+          !existingRevealed.isPicked &&
+          !existingRevealed.isDiscarded
+        ) {
+          return { emptyPool: false, revealedCard: existingRevealed, category };
+        }
+      }
+
+      const eligible = await tx.draftCardStack.findMany({
+        where: { roomId, category, isPicked: false, isDiscarded: false },
+        include: { player: { include: { image: true, stats: true } } },
+      });
+
+      if (eligible.length === 0) {
+        await tx.room.update({
+          where: { id: roomId },
+          data: {
+            currentRevealedCardId: null,
+            currentRevealedParticipantId: null,
+          },
+        });
+        return { emptyPool: true, revealedCard: null, category };
+      }
+
+      const chosen = eligible[randomInt(eligible.length)];
+
+      await tx.room.update({
+        where: { id: roomId },
+        data: {
+          currentRevealedCardId: chosen.id,
+          currentRevealedParticipantId: participant.id,
+        },
+      });
+
+      const turnCount = await tx.draftTurn.count({ where: { roomId } });
+      await tx.draftTurn.create({
+        data: {
+          roomId,
+          participantId: participant.id,
+          category,
+          turnNumber: turnCount + 1,
+          action: 'REVEAL',
+          cardId: chosen.id,
+        },
+      });
+
+      return { emptyPool: false, revealedCard: chosen, category };
+    },
+    { timeout: 15000, maxWait: 10000 }
+  );
+}
+
+export async function pickCard(roomId: string, userId: string, cardId?: string) {
   return prisma.$transaction(async (tx) => {
     const room = await tx.room.findUnique({
       where: { id: roomId },
@@ -258,24 +353,33 @@ export async function pickCard(roomId: string, userId: string, cardId: string) {
       throw new Error(`It is currently ${activeParticipant?.displayName || 'another user'}'s turn.`);
     }
 
+    if (!room.currentRevealedCardId || room.currentRevealedParticipantId !== participant.id) {
+      throw new Error('Reveal the mystery card first before picking a player.');
+    }
+
+    const targetCardId = room.currentRevealedCardId;
+    if (cardId && cardId !== targetCardId) {
+      throw new Error('Selected card does not match your currently revealed mystery card.');
+    }
+
     const card = await tx.draftCardStack.findUnique({
-      where: { id: cardId },
+      where: { id: targetCardId },
       include: { player: { include: { image: true, stats: true } } },
     });
     if (!card || card.roomId !== roomId || card.category !== category) {
-      throw new Error('Selected card does not belong to the active category stack.');
+      throw new Error('Revealed card does not belong to the active category stack.');
     }
-    if (card.isPicked) {
-      throw new Error('This card has already been drafted by another participant.');
+    if (card.isPicked || card.isDiscarded) {
+      throw new Error('This card is no longer available in the pool.');
     }
 
     // Atomic conditional update to prevent double-ownership race conditions
     const lockRes = await tx.draftCardStack.updateMany({
-      where: { id: cardId, isPicked: false },
+      where: { id: targetCardId, isPicked: false, isDiscarded: false },
       data: { isPicked: true },
     });
     if (lockRes.count !== 1) {
-      throw new Error('Card was just claimed by another player.');
+      throw new Error('Card was just claimed or discarded.');
     }
 
     const pickCount = await tx.draftCardOwnership.count({ where: { roomId } });
@@ -322,6 +426,8 @@ export async function pickCard(roomId: string, userId: string, cardId: string) {
       data: {
         currentTurnIndex: nextTurnIndex,
         turnStartedAt: new Date(),
+        currentRevealedCardId: null,
+        currentRevealedParticipantId: null,
       },
     });
 
@@ -367,8 +473,97 @@ export async function passTurn(roomId: string, userId: string, isTimeout = false
       },
     });
 
-    if (!isTimeout && passRecord.passesUsed >= passRecord.passLimit) {
-      throw new Error('No passes remaining in this category. Pick a card or confirm Next Set.');
+    if (!isTimeout) {
+      if (!room.currentRevealedCardId || room.currentRevealedParticipantId !== participant.id) {
+        throw new Error('Reveal a mystery card before passing.');
+      }
+      if (passRecord.passesUsed >= passRecord.passLimit) {
+        throw new Error('NO PASSES LEFT — you must pick this revealed player.');
+      }
+
+      const discardedId = room.currentRevealedCardId;
+      await tx.draftCardStack.updateMany({
+        where: { id: discardedId, isPicked: false, isDiscarded: false },
+        data: { isDiscarded: true },
+      });
+
+      await tx.passUsage.update({
+        where: { id: passRecord.id },
+        data: { passesUsed: { increment: 1 } },
+      });
+
+      const turnCount = await tx.draftTurn.count({ where: { roomId } });
+      await tx.draftTurn.create({
+        data: {
+          roomId,
+          participantId: participant.id,
+          category,
+          turnNumber: turnCount + 1,
+          action: 'PASS',
+          cardId: discardedId,
+        },
+      });
+
+      // Immediately reveal a fresh random eligible card for the SAME participant (do NOT advance turn)
+      const eligible = await tx.draftCardStack.findMany({
+        where: { roomId, category, isPicked: false, isDiscarded: false },
+        include: { player: { include: { image: true, stats: true } } },
+      });
+
+      if (eligible.length === 0) {
+        await tx.room.update({
+          where: { id: roomId },
+          data: {
+            currentRevealedCardId: null,
+            currentRevealedParticipantId: null,
+            turnStartedAt: new Date(),
+          },
+        });
+        return {
+          passedBy: participant.displayName,
+          category,
+          nextRevealedCard: null,
+          emptyPool: true,
+          advancedTurn: false,
+        };
+      }
+
+      const nextCard = eligible[randomInt(eligible.length)];
+      await tx.room.update({
+        where: { id: roomId },
+        data: {
+          currentRevealedCardId: nextCard.id,
+          currentRevealedParticipantId: participant.id,
+          turnStartedAt: new Date(),
+        },
+      });
+
+      await tx.draftTurn.create({
+        data: {
+          roomId,
+          participantId: participant.id,
+          category,
+          turnNumber: turnCount + 2,
+          action: 'REVEAL',
+          cardId: nextCard.id,
+        },
+      });
+
+      return {
+        passedBy: participant.displayName,
+        category,
+        nextRevealedCard: nextCard,
+        emptyPool: false,
+        advancedTurn: false,
+      };
+    }
+
+    // Server timeout auto-pass: discard any currently revealed card, consume pass if available, and advance turn
+    if (room.currentRevealedCardId && room.currentRevealedParticipantId === participant.id) {
+      await tx.draftCardStack.updateMany({
+        where: { id: room.currentRevealedCardId, isPicked: false, isDiscarded: false },
+        data: { isDiscarded: true },
+      });
     }
 
     if (passRecord.passesUsed < passRecord.passLimit) {
@@ -385,7 +580,8 @@ export async function passTurn(roomId: string, userId: string, isTimeout = false
         participantId: participant.id,
         category,
         turnNumber: turnCount + 1,
-        action: isTimeout ? 'TIMEOUT_PASS' : 'PASS',
+        action: 'TIMEOUT_PASS',
+        cardId: room.currentRevealedCardId,
       },
     });
 
@@ -402,10 +598,18 @@ export async function passTurn(roomId: string, userId: string, isTimeout = false
       data: {
         currentTurnIndex: nextTurnIndex,
         turnStartedAt: new Date(),
+        currentRevealedCardId: null,
+        currentRevealedParticipantId: null,
       },
     });
 
-    return { passedBy: participant.displayName, category };
+    return {
+      passedBy: participant.displayName,
+      category,
+      nextRevealedCard: null,
+      emptyPool: false,
+      advancedTurn: true,
+    };
   }, { timeout: 15000, maxWait: 10000 });
 }
 
@@ -481,6 +685,8 @@ export async function confirmNextSet(roomId: string, userId: string) {
             currentCategory: nextCat,
             currentTurnIndex: 0,
             turnStartedAt: new Date(),
+            currentRevealedCardId: null,
+            currentRevealedParticipantId: null,
           },
         });
 
@@ -493,13 +699,19 @@ export async function confirmNextSet(roomId: string, userId: string) {
             status: 'SQUAD_BUILDER',
             currentCategory: null,
             turnStartedAt: null,
+            currentRevealedCardId: null,
+            currentRevealedParticipantId: null,
           },
         });
         return { unlockedCategory: null, completedDraft: true, approvalCount: approvals.length, totalParticipants: room.participants.length };
       }
     } else {
-      // If it was this participant's turn, advance turn to next non-ready participant
+      // If it was this participant's turn, clear any unpicked revealed card and advance turn to next non-ready participant
       const activeParticipant = room.participants[room.currentTurnIndex];
+      const clearReveal =
+        room.currentRevealedParticipantId === participant.id
+          ? { currentRevealedCardId: null, currentRevealedParticipantId: null }
+          : {};
       if (activeParticipant && activeParticipant.id === participant.id) {
         const nextTurnIndex = await computeNextTurnIndex(
           tx,
@@ -510,7 +722,12 @@ export async function confirmNextSet(roomId: string, userId: string) {
         );
         await tx.room.update({
           where: { id: roomId },
-          data: { currentTurnIndex: nextTurnIndex, turnStartedAt: new Date() },
+          data: { currentTurnIndex: nextTurnIndex, turnStartedAt: new Date(), ...clearReveal },
+        });
+      } else if (Object.keys(clearReveal).length > 0) {
+        await tx.room.update({
+          where: { id: roomId },
+          data: clearReveal,
         });
       }
       return { unlockedCategory: null, completedDraft: false, approvalCount: approvals.length, totalParticipants: room.participants.length };
@@ -682,16 +899,30 @@ export async function fetchRoomSnapshot(roomId: string) {
   if (!room) return null;
 
   const currentCat = room.currentCategory as DraftCategory | null;
-  const availableCards =
+  const totalRemainingInCategory =
     room.status === 'DRAFTING' && currentCat
-      ? await prisma.draftCardStack.findMany({
-          where: { roomId, category: currentCat, isPicked: false },
-          include: { player: { include: { image: true, stats: true } } },
-          orderBy: { stackOrder: 'asc' },
+      ? await prisma.draftCardStack.count({
+          where: { roomId, category: currentCat, isPicked: false, isDiscarded: false },
         })
-      : [];
+      : 0;
 
-  const totalRemainingInCategory = availableCards.length;
+  let currentRevealedCard: Awaited<ReturnType<typeof prisma.draftCardStack.findUnique>> | null = null;
+  if (room.status === 'DRAFTING' && currentCat && room.currentRevealedCardId) {
+    const candidate = await prisma.draftCardStack.findUnique({
+      where: { id: room.currentRevealedCardId },
+      include: { player: { include: { image: true, stats: true } } },
+    });
+    if (
+      candidate &&
+      candidate.roomId === roomId &&
+      candidate.category === currentCat &&
+      !candidate.isPicked &&
+      !candidate.isDiscarded
+    ) {
+      currentRevealedCard = candidate;
+    }
+  }
+
   const activeTurnParticipant = room.status === 'DRAFTING' ? room.participants[room.currentTurnIndex] || null : null;
 
   const participantSummaries = room.participants.map((p) => {
@@ -758,7 +989,7 @@ export async function fetchRoomSnapshot(roomId: string) {
     room,
     participantSummaries,
     activeTurnParticipant,
-    availableCards,
+    currentRevealedCard,
     totalRemainingInCategory,
     approvalCount,
     galleryTeams,
@@ -773,7 +1004,7 @@ export function projectRoomStateForUser(
     room,
     participantSummaries,
     activeTurnParticipant,
-    availableCards,
+    currentRevealedCard,
     totalRemainingInCategory,
     approvalCount,
     galleryTeams,
@@ -819,7 +1050,17 @@ export function projectRoomStateForUser(
     activeTurnParticipantId: activeTurnParticipant?.id || null,
     activeTurnUserId: activeTurnParticipant?.userId || null,
     categoryStates: room.categoryStates,
-    availableCards,
+    currentRevealedCard:
+      currentRevealedCard &&
+      currentParticipant &&
+      room.currentRevealedParticipantId === currentParticipant.id
+        ? currentRevealedCard
+        : null,
+    isCardRevealed: Boolean(currentRevealedCard),
+    emptyPool:
+      room.status === 'DRAFTING' &&
+      totalRemainingInCategory === 0 &&
+      !currentRevealedCard,
     totalRemainingInCategory,
     approvalCount,
     myDraftedCards,

@@ -8,6 +8,7 @@ import {
   passTurn,
   pickCard,
   projectRoomStateForUser,
+  revealMysteryCard,
   startDraftForRoom,
   validateAndSubmitPlayingXI,
 } from '../engine/draftEngine.js';
@@ -307,6 +308,26 @@ roomsRouter.post('/:code/start', requireUser, async (req: AuthenticatedRequest, 
   }
 });
 
+roomsRouter.post('/:code/reveal', requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const code = String(req.params.code).trim().toUpperCase();
+    const room = await prisma.room.findUnique({ where: { code } });
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+    const result = await revealMysteryCard(room.id, req.user!.id);
+    const snapshot = await broadcastRoomState(room.id, {
+      type: result.emptyPool ? 'POOL_EMPTY' : 'CARD_REVEALED',
+      category: result.category,
+    });
+    const state = snapshot ? projectRoomStateForUser(snapshot, req.user!.id) : await getRoomStateForUser(room.id, req.user!.id);
+    res.json({ state, revealedCard: result.revealedCard, emptyPool: result.emptyPool });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to reveal mystery card.' });
+  }
+});
+
 roomsRouter.post('/:code/pick', requireUser, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const code = String(req.params.code).trim().toUpperCase();
@@ -315,7 +336,8 @@ roomsRouter.post('/:code/pick', requireUser, async (req: AuthenticatedRequest, r
       res.status(404).json({ error: 'Room not found.' });
       return;
     }
-    const result = await pickCard(room.id, req.user!.id, String(req.body?.cardId || ''));
+    const cardId = typeof req.body?.cardId === 'string' && req.body.cardId ? req.body.cardId : undefined;
+    const result = await pickCard(room.id, req.user!.id, cardId);
     const snapshot = await broadcastRoomState(room.id, { type: 'CARD_PICKED', category: result.category });
     const state = snapshot ? projectRoomStateForUser(snapshot, req.user!.id) : await getRoomStateForUser(room.id, req.user!.id);
     res.json({ state });
@@ -333,9 +355,12 @@ roomsRouter.post('/:code/pass', requireUser, async (req: AuthenticatedRequest, r
       return;
     }
     const result = await passTurn(room.id, req.user!.id);
-    const snapshot = await broadcastRoomState(room.id, { type: 'TURN_PASSED', by: result.passedBy });
+    const snapshot = await broadcastRoomState(room.id, {
+      type: result.emptyPool ? 'POOL_EMPTY' : 'TURN_PASSED',
+      by: result.passedBy,
+    });
     const state = snapshot ? projectRoomStateForUser(snapshot, req.user!.id) : await getRoomStateForUser(room.id, req.user!.id);
-    res.json({ state });
+    res.json({ state, nextRevealedCard: result.nextRevealedCard, emptyPool: result.emptyPool });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Failed to pass turn.' });
   }

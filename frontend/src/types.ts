@@ -158,6 +158,8 @@ export interface RoomState {
     currentCategory: DraftCategory | null;
     currentTurnIndex: number;
     turnStartedAt: string | null;
+    currentRevealedCardId: string | null;
+    currentRevealedParticipantId: string | null;
     configLocked: boolean;
   };
   settings: RoomSettings | null;
@@ -172,7 +174,9 @@ export interface RoomState {
     status: 'LOCKED' | 'ACTIVE' | 'COMPLETED';
     totalCards: number;
   }>;
-  availableCards: DraftStackCard[];
+  currentRevealedCard: DraftStackCard | null;
+  isCardRevealed: boolean;
+  emptyPool: boolean;
   totalRemainingInCategory: number;
   approvalCount: number;
   myDraftedCards: OwnedCard[];

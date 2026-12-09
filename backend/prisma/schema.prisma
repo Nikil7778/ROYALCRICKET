@@ -21,17 +21,19 @@ model User {
 }
 
 model Room {
-  id                  String   @id @default(uuid())
-  code                String   @unique
-  name                String
-  adminUserId         String
-  status              String   @default("LOBBY") // LOBBY | DRAFTING | SQUAD_BUILDER | COMPLETED
-  currentCategory     String?  // BATTER | ALL_ROUNDER | BOWLER | WICKETKEEPER
-  currentTurnIndex    Int      @default(0)
-  turnStartedAt       DateTime?
-  configLocked        Boolean  @default(false)
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
+  id                           String    @id @default(uuid())
+  code                         String    @unique
+  name                         String
+  adminUserId                  String
+  status                       String    @default("LOBBY") // LOBBY | DRAFTING | SQUAD_BUILDER | COMPLETED
+  currentCategory              String?   // BATTER | ALL_ROUNDER | BOWLER | WICKETKEEPER
+  currentTurnIndex             Int       @default(0)
+  turnStartedAt                DateTime?
+  currentRevealedCardId        String?
+  currentRevealedParticipantId String?
+  configLocked                 Boolean   @default(false)
+  createdAt                    DateTime  @default(now())
+  updatedAt                    DateTime  @updatedAt
 
   admin           User                 @relation("RoomAdmin", fields: [adminUserId], references: [id])
   settings        RoomSettings?
@@ -177,19 +179,20 @@ model DraftCategoryState {
 }
 
 model DraftCardStack {
-  id         String  @id @default(uuid())
-  roomId     String
-  category   String
-  playerId   String
-  stackOrder Int
-  isPicked   Boolean @default(false)
+  id          String  @id @default(uuid())
+  roomId      String
+  category    String
+  playerId    String
+  stackOrder  Int
+  isPicked    Boolean @default(false)
+  isDiscarded Boolean @default(false)
 
   room      Room                 @relation(fields: [roomId], references: [id], onDelete: Cascade)
   player    Player               @relation(fields: [playerId], references: [id])
   ownership DraftCardOwnership?
 
   @@unique([roomId, playerId])
-  @@index([roomId, category, isPicked])
+  @@index([roomId, category, isPicked, isDiscarded])
 }
 
 model DraftCardOwnership {

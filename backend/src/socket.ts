@@ -6,6 +6,7 @@ import {
   passTurn,
   pickCard,
   projectRoomStateForUser,
+  revealMysteryCard,
 } from './engine/draftEngine.js';
 
 let ioInstance: SocketServer | null = null;
@@ -106,7 +107,21 @@ export function initSocketHandlers(io: SocketServer) {
       }
     });
 
-    socket.on('draft:pick', async ({ roomId, cardId }: { roomId: string; cardId: string }, cb?: (resp: any) => void) => {
+    socket.on('draft:reveal', async ({ roomId }: { roomId: string }, cb?: (resp: any) => void) => {
+      try {
+        const result = await revealMysteryCard(roomId, user.id);
+        const snapshot = await broadcastRoomState(roomId, {
+          type: result.emptyPool ? 'POOL_EMPTY' : 'CARD_REVEALED',
+          category: result.category,
+        });
+        const state = snapshot ? projectRoomStateForUser(snapshot, user.id) : null;
+        cb?.({ ok: true, state, revealedCard: result.revealedCard, emptyPool: result.emptyPool });
+      } catch (err: any) {
+        cb?.({ error: err?.message || 'Reveal failed' });
+      }
+    });
+
+    socket.on('draft:pick', async ({ roomId, cardId }: { roomId: string; cardId?: string }, cb?: (resp: any) => void) => {
       try {
         const result = await pickCard(roomId, user.id, cardId);
         await broadcastRoomState(roomId, { type: 'CARD_PICKED', category: result.category });
@@ -119,8 +134,12 @@ export function initSocketHandlers(io: SocketServer) {
     socket.on('draft:pass', async ({ roomId }: { roomId: string }, cb?: (resp: any) => void) => {
       try {
         const result = await passTurn(roomId, user.id);
-        await broadcastRoomState(roomId, { type: 'TURN_PASSED', by: result.passedBy });
-        cb?.({ ok: true });
+        const snapshot = await broadcastRoomState(roomId, {
+          type: result.emptyPool ? 'POOL_EMPTY' : 'TURN_PASSED',
+          by: result.passedBy,
+        });
+        const state = snapshot ? projectRoomStateForUser(snapshot, user.id) : null;
+        cb?.({ ok: true, state, nextRevealedCard: result.nextRevealedCard, emptyPool: result.emptyPool });
       } catch (err: any) {
         cb?.({ error: err?.message || 'Pass failed' });
       }
@@ -184,18 +203,18 @@ export function initSocketHandlers(io: SocketServer) {
 
           const policy = room.settings?.timerTimeoutPolicy || 'AUTO_PASS';
           if (policy === 'AUTO_PICK' && room.currentCategory) {
-            const topCard = await prisma.draftCardStack.findFirst({
-              where: { roomId: room.id, category: room.currentCategory, isPicked: false },
-              orderBy: { stackOrder: 'asc' },
-            });
-            if (topCard) {
-              try {
-                await pickCard(room.id, activeP.userId, topCard.id);
+            try {
+              const revealed =
+                room.currentRevealedCardId && room.currentRevealedParticipantId === activeP.id
+                  ? { emptyPool: false, revealedCard: { id: room.currentRevealedCardId } }
+                  : await revealMysteryCard(room.id, activeP.userId);
+              if (!revealed.emptyPool && revealed.revealedCard) {
+                await pickCard(room.id, activeP.userId, revealed.revealedCard.id);
                 await broadcastRoomState(room.id, { type: 'TIMEOUT_AUTO_PICK', userId: activeP.userId });
                 continue;
-              } catch {
-                // fallback to pass below
               }
+            } catch {
+              // fallback to pass below
             }
           }
 
